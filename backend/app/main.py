@@ -38,7 +38,7 @@ from app.core.refrenceNumber import (
     generate_job_id,
     generate_training_id
 )
-from app.models import QuotationStatusUpdate, UserCreate
+from app.models import BillStatusStatusUpdate, ProductHsnResponse, ProductReturnRequest, ProductUpdate, QuotationStatusUpdate, StatusUpdate, UserCreate
 from app.models import (
     Quotation,
     QuotationProduct,
@@ -174,7 +174,8 @@ from app.models import (
     NoteCreateSchema,
     StatusUpdateSchema,
     AssignRequestSchema,
-    ViewServiceRequestSchema
+    ViewServiceRequestSchema,
+    ProductCreate
 )
 import uuid
 import shutil
@@ -685,6 +686,7 @@ async def get_users_route(
                 "pincode": getattr(user, "pincode", None),
                 "created_at": str(getattr(user, "created_at", "")),
                 "organisation_name": str(getattr(user, "organisation_name", "")),
+                "gstin": str(getattr(user, "gstin", "")),
             }
         )
 
@@ -997,6 +999,10 @@ def get_quotation_by_ref_route(ref_no: str, db: SessionDep):
                 "product_name": getattr(p, "product_name", ""),
                 "unit": getattr(p, "unit", ""),
                 "quantity": getattr(p, "quantity", 0),
+                "unit_price": float(getattr(p, "price", 0.0)),
+                "total_price": float(getattr(p, "total", 0.0)),
+                "gst": float(getattr(p, "gst", 0.0)),
+                "product_id": getattr(p, "product_id", None),
             }
         )
 
@@ -2316,7 +2322,54 @@ def read_project_full_details(project_id: str, db: SessionDep):
     db_project = crud.get_project_full_details(db=db, project_id=project_id)
     if not db_project:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
-    return db_project
+
+    valid_bills = [
+        b for b in (db_project.bills or [])
+        if (b.status or "").lower() != "cancelled"
+    ]
+
+    total_bill_value = round(sum(float(b.total_amount or 0.0) for b in valid_bills), 2)
+    total_bill_discount = round(sum(float(b.discount or 0.0) for b in valid_bills), 2)
+    total_bill_roundoff = round(sum(float(b.round_off or 0.0) for b in valid_bills), 2)
+
+    total_product_cost = crud.calculate_project_product_cost(db, db_project)
+    total_project_expense = round(
+        sum(float(exp.expense_value or 0.0) for exp in (db_project.expenses or [])), 2
+    )
+    total_commission_cost = round(
+        sum(float(c.commission_amount or 0.0) for c in (db_project.commissions or [])), 2
+    )
+
+    # NOTE: If `Bill.total_amount` already has `discount` and `round_off` subtracted
+    # when the bill was created, use `total_bill_value` directly as Net Revenue.
+    # If `Bill.total_amount` is gross before discount/round_off, subtract both below:
+    gross_revenue = (
+        total_bill_value
+        if valid_bills
+        else float(db_project.quotation.total_amount or 0.0) if db_project.quotation else 0.0
+    )
+
+    # Deduct discount, roundoff, product cost, project expenses, and commissions
+    net_estimated_profit = round(
+        gross_revenue
+        - total_bill_discount
+        - total_bill_roundoff
+        - total_product_cost
+        - total_project_expense
+        - total_commission_cost,
+        2,
+    )
+
+    response_data = ProjectFullDetailsPublic.model_validate(db_project)
+    response_data.total_bill_value = total_bill_value
+    response_data.total_bill_discount = total_bill_discount
+    response_data.total_bill_roundoff = total_bill_roundoff
+    response_data.total_product_cost = total_product_cost
+    response_data.total_project_expense = total_project_expense
+    response_data.total_commission_cost = total_commission_cost
+    response_data.net_estimated_profit = net_estimated_profit
+
+    return response_data
 
 
 @app.get("/projects/", response_model=List[ProjectPublic], tags=["project"])
@@ -2467,6 +2520,9 @@ def create_bill_route(
             "message": "Bill created successfully",
             "data": encrypted_data,
         }
+    except HTTPException:
+        session.rollback()
+        raise
     except Exception as e:
         session.rollback()
         raise HTTPException(
@@ -2588,6 +2644,77 @@ def update_bill_status_endpoint(
     return crud.update_bill_status(db, db_bill=db_bill, status_update=status_data)
 
 
+@app.patch(
+    "/bills/{bill_reference_number:path}/billstatus",
+    response_model=BillRead,
+    status_code=status.HTTP_200_OK,
+    tags=["Bills"],
+)
+def update_bill_status_endpoint(
+    bill_reference_number: str, status_data: BillStatusStatusUpdate, db: SessionDep
+):
+    """
+    Update bill status by bill_refrence_number or url_call.
+    """
+    slash_ref_no = bill_reference_number.replace("_", "/")
+    underscore_ref_no = bill_reference_number.replace("/", "_")
+
+    statement = select(Bill).where(
+        (Bill.bill_refrence_number == slash_ref_no)
+        | (Bill.bill_refrence_number == bill_reference_number)
+        | (Bill.url_call == underscore_ref_no)
+    )
+    db_bill = db.exec(statement).first()
+
+    if db_bill is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Bill with reference number '{bill_reference_number}' not found.",
+        )
+
+    return crud.update_bill_status_status(db, db_bill=db_bill, status_update=status_data)
+@app.post(
+    "/bills/return-product",
+    response_model=dict,
+    tags=["Bills"],
+    summary="Process a customer product return and restock inventory",
+)
+def return_bill_product_route(
+    envelope: EncryptedFormEnvelope,
+    session: SessionDep,
+    current_user: CurrentUser,
+):
+    decrypted_data = security.decrypt_form_data(envelope.model_dump())
+    if not decrypted_data:
+        raise HTTPException(
+            status_code=400,
+            detail="Security verification failed. Invalid encryption envelope.",
+        )
+
+    try:
+        return_req = ProductReturnRequest(**decrypted_data)
+        result = crud.process_customer_product_return(
+            session=session, return_req=return_req
+        )
+
+        json_safe_data = jsonable_encoder(result)
+        encrypted_data = security.encrypt_form_data(json_safe_data)
+
+        return {
+            "status": 200,
+            "message": "Product return processed successfully",
+            "data": encrypted_data,
+        }
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process product return: {str(e)}",
+        )
+    
 # @app.get("/bills/{bill_refrence_number}",response_model=dict,tags=["Bills"],summary="Get single bill details by reference number",)
 # def get_single_bill_route(
 #     bill_refrence_number: str,
@@ -3395,6 +3522,12 @@ def remove_stock(stock_id: int, db: SessionDep,):
     return None
 
 
+
+
+
+
+
+
 @app.get("/assets", response_model=List[AssetResponse], tags=["Assets"])
 def read_all_assets(
     db: SessionDep, skip: int = 0, limit: int = 100,
@@ -3910,3 +4043,93 @@ def add_service_request_note(payload: NoteCreateSchema, db: SessionDep):
                 )
 
     return {"status": 200, "message": "Note added and notification dispatched.", "note_id": note.id}
+
+
+
+# ==========================================
+# PRODUCT ROUTES (/products)
+# ==========================================
+@app.get("/products", tags=["Inventory"])
+def list_products(db: SessionDep):
+    return crud.get_all_products(db)
+
+
+@app.post("/products", tags=["Inventory"])
+def add_product(payload: ProductCreate, db: SessionDep):
+    return crud.create_product(db, payload.model_dump())
+
+
+@app.put("/products/{product_id}", tags=["Inventory"])
+def edit_product(product_id: int, payload: ProductUpdate, db: SessionDep):
+    return crud.update_product(db, product_id, payload.model_dump(exclude_unset=True))
+
+
+@app.patch("/products/{product_id}/status", tags=["Inventory"])
+def change_product_status(product_id: int, payload: StatusUpdate, db: SessionDep):
+    return crud.update_product_status(db, product_id, payload.status)
+
+
+@app.delete("/products/{product_id}", tags=["Inventory"])
+def remove_product(product_id: int, db: SessionDep):
+    return crud.delete_product(db, product_id)
+
+
+# ==========================================
+# STOCK MOVEMENTS ROUTES (/stock-movements)
+# ==========================================
+@app.get("/stock-movements", tags=["Inventory"])
+def list_stock_movements(db: SessionDep):
+    return crud.get_all_movements(db)
+
+
+@app.post("/stock-movements", tags=["Inventory"])
+async def create_stock_movement(
+    db: SessionDep,
+    product_id: int = Form(...),
+    movement_type: str = Form(...),
+    quantity: int = Form(...),
+    unit_price: float = Form(0.0),
+    is_sellable: str = Form("1"),
+    reference_type: str = Form("MANUAL"),
+    reference_id: str = Form(""),
+    bill_number: Optional[str] = Form(None),
+    supplier_name: Optional[str] = Form(None),
+    reason: Optional[str] = Form(None),
+    bill_file: Optional[UploadFile] = File(None),
+):
+    saved_file_path = None
+    if bill_file and bill_file.filename:
+        # ext = os.path.splitext(bill_file.filename)[1]
+        # unique_name = f"{uuid.uuid4().hex}{ext}"
+        # disk_path = os.path.join(UPLOAD_DIR, unique_name)
+        # with open(disk_path, "wb") as buffer:
+        #     shutil.copyfileobj(bill_file.file, buffer)
+        # saved_file_path = f"/uploads/bills/{unique_name}"
+        saved_file_path =save_uploaded_file(bill_file, "", "uploads/purchase_stock_bill")
+        purchase_stock_bill_url =f"{settings.BASE_URL}/{saved_file_path}"
+
+    sellable_bool = is_sellable.lower() in ("1", "true", "yes")
+
+    movement = crud.record_stock_movement(
+        db=db,
+        product_id=product_id,
+        movement_type=movement_type,
+        quantity=quantity,
+        unit_price=Decimal(str(unit_price)),
+        reference_type=reference_type,
+        reference_id=reference_id,
+        is_sellable=sellable_bool,
+        bill_number=bill_number,
+        supplier_name=supplier_name,
+        bill_file_path=purchase_stock_bill_url,
+        reason=reason,
+    )
+    return {"message": "Stock movement recorded", "id": movement.id}
+
+
+@app.get("/products/{product_id}/hsn", response_model=ProductHsnResponse, tags=["Inventory"])
+def fetch_product_hsn(product_id: int, db: SessionDep):
+    result = crud.get_product_hsn_by_id(db, product_id)
+    if not result:
+        raise HTTPException(status_code=404, detail=f"Product with id {product_id} not found")
+    return result

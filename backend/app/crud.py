@@ -11,7 +11,12 @@ from app.models import ContactForm, QuotationRequest, QuotationRequestPublic
 from sqlalchemy import or_, desc
 from sqlalchemy import text
 import json
+from app import models
 from app.models import (
+    Product, 
+    StockMovement,
+    Bill, 
+    BillItem,
     EmployeePayment,
     BillTaxItemReport,
     BillTaxReportSummary,
@@ -100,7 +105,7 @@ from app.models import User, QuotationRequest
 from app.core import security
 from app.core.config import settings
 from datetime import timedelta
-from .models import UserSession, TokenResponse
+from .models import BillStatusStatusUpdate, ProductReturnRequest, ProductReturnRequest, UserSession, TokenResponse
 from datetime import datetime, timedelta, timezone
 
 SECRET_KEY = settings.SECRET_KEY
@@ -335,6 +340,7 @@ def create_quotation(
     for item in quotation_in.items:
         db_product = QuotationProduct(
             quotation_reference_number=quotation_in.refNo,
+            product_id=item.product_id,
             product_name=item.itemDescription,
             quantity=item.qty,
             unit=item.unit,
@@ -457,6 +463,7 @@ def update_quotation_by_ref_number(
     for item in payload.items:
         new_prod = QuotationProduct(
             quotation_reference_number=quotation.quotation_reference_number,
+            product_id=item.product_id,
             product_name=item.itemDescription,
             quantity=item.qty,
             unit=item.unit,
@@ -597,13 +604,57 @@ def get_project_full_details(db: Session, project_id: str) -> Optional[Project]:
             selectinload(Project.payments),
             selectinload(Project.followups),
             selectinload(Project.client_employee),
-            selectinload(Project.quotation),
+            selectinload(Project.quotation).selectinload(Quotation.products),
+            selectinload(Project.bills).selectinload(Bill.items),
+            selectinload(Project.commissions),
             selectinload(Project.project_employees).selectinload(
                 ProjectEmployee.client_employee
             ),
         )
     )
     return db.exec(statement).first()
+
+
+def calculate_project_product_cost(db: Session, db_project: Project) -> float:
+    """
+    Calculates total purchase cost (COGS) of products used in the project's valid bills
+    (or falls back to quotation products if no bills exist yet).
+    """
+    valid_bills = [
+        b for b in (db_project.bills or [])
+        if (b.status or "").lower() != "cancelled"
+    ]
+
+    # Collect product_ids and quantities
+    product_quantities: Dict[int, int] = {}
+    if valid_bills:
+        for bill in valid_bills:
+            for item in (bill.items or []):
+                if item.product_id:
+                    product_quantities[item.product_id] = (
+                        product_quantities.get(item.product_id, 0) + int(item.quantity or 0)
+                    )
+    elif db_project.quotation and db_project.quotation.products:
+        for q_item in db_project.quotation.products:
+            if q_item.product_id:
+                product_quantities[q_item.product_id] = (
+                    product_quantities.get(q_item.product_id, 0) + int(q_item.quantity or 0)
+                )
+
+    if not product_quantities:
+        return 0.0
+
+    products = db.exec(
+        select(Product).where(Product.id.in_(list(product_quantities.keys())))
+    ).all()
+
+    total_cost = 0.0
+    for prod in products:
+        qty = product_quantities.get(int(prod.id), 0)
+        purchase_rate = float(prod.purchase_price or 0.0)
+        total_cost += qty * purchase_rate
+
+    return round(total_cost, 2)
 
 
 # Lightweight project list
@@ -1006,11 +1057,37 @@ def get_all_employees_with_details(
 
 
 def create_bill_with_items(session: Session, bill_data: dict) -> Bill:
-
     bill_ref_no = bill_data.get("bill_refrence_number")
     urlcall = bill_ref_no.replace("/", "_")
+    items_payload = bill_data.get("items", [])
 
-    # 1. Instantiate Parent Bill
+    # 1. Validate & Deduct Stock from `products.current_stock`
+    for item in items_payload:
+        product_id = item.get("product_id")
+        qty = int(item.get("quantity") or 0)
+
+        if product_id and qty > 0:
+            product = session.exec(
+                select(Product).where(Product.id == product_id).with_for_update()
+            ).first()
+
+            if not product:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Product ID {product_id} not found."
+                )
+
+            available_stock = int(product.current_stock or 0)
+            if available_stock < qty:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Insufficient stock for '{product.name}' (Available: {available_stock}, Requested: {qty})."
+                )
+
+            product.current_stock = available_stock - qty
+            session.add(product)
+
+    # 2. Instantiate Parent Bill
     new_bill = Bill(
         bill_refrence_number=bill_ref_no,
         quotation_reference_number=bill_data.get("quotation_reference_number"),
@@ -1019,37 +1096,60 @@ def create_bill_with_items(session: Session, bill_data: dict) -> Bill:
         status=bill_data.get("status", "unpaid"),
         url_call=urlcall,
         place_of_supply=bill_data.get("place_of_supply", ""),
+        discount=float(bill_data.get("discount") or 0.0),
+        round_off=float(bill_data.get("round_off") or 0.0),
+        bill_status=bill_data.get("bill_status") or None,
     )
     session.add(new_bill)
-    session.commit()
-    session.refresh(new_bill)
+    session.flush()  # Ensures bill_refrence_number is inserted before child FK rows
 
-    # 2. Add Item Rows
-    items_payload = bill_data.get("items", [])
+    # 3. Add BillItem Rows & Record `SALE_OUT` in `stock_movements`
     for item in items_payload:
+        product_id = item.get("product_id")
+        qty = int(item.get("quantity") or 0)
+        price = (
+            item.get("price_per_unit")
+            if "price_per_unit" in item
+            else item.get("pricePerUnit", 0.0)
+        )
+
         bill_item = BillItem(
             bill_refrence_number=bill_ref_no,
+            product_id=product_id,
             name=item.get("name"),
             hsn=item.get("hsn"),
-            quantity=item.get("quantity", 0),
+            quantity=qty,
             unit=item.get("unit"),
-            price_per_unit=item.get("pricePerUnit", 0.0),
+            price_per_unit=price,
         )
         session.add(bill_item)
 
+        if product_id and qty > 0:
+            movement = StockMovement(
+                product_id=product_id,
+                movement_type="SALE_OUT",
+                quantity=qty,
+                unit_price=price,
+                is_sellable=1,
+                reference_type="BILL",
+                reference_id=bill_ref_no,
+                reason=f"Sold via Tax Invoice {bill_ref_no}",
+            )
+            session.add(movement)
+
+    # 4. Single atomic commit (if anything fails, stock deduction rolls back)
     session.commit()
     session.refresh(new_bill)
     return new_bill
 
 
 def update_bill_with_items(session: Session, bill_id: str, bill_data: dict) -> Bill:
-    # 1. Fetch existing bill
     bill = get_bill_by_url_call(session, bill_id)
     if not bill:
         raise ValueError(f"Bill with ID {bill_id} not found")
 
-    # 2. Update scalar fields
-    bill_ref_no = bill_data.get("bill_refrence_number", bill.bill_refrence_number)
+    old_ref_no = bill.bill_refrence_number
+    bill_ref_no = bill_data.get("bill_refrence_number", old_ref_no)
     bill.bill_refrence_number = bill_ref_no
     bill.url_call = bill_ref_no.replace("/", "_")
     bill.quotation_reference_number = bill_data.get(
@@ -1061,27 +1161,83 @@ def update_bill_with_items(session: Session, bill_id: str, bill_data: dict) -> B
     bill.total_amount = bill_data.get("total_amount", bill.total_amount)
     bill.status = bill_data.get("status", bill.status)
     bill.place_of_supply = bill_data.get("place_of_supply", bill.place_of_supply)
-    bill.discount = bill_data.get("discount", bill.discount)
 
-    # 3. Replace/Update line items if provided
+    if "discount" in bill_data:
+        bill.discount = float(bill_data.get("discount") or 0.0)
+    if "round_off" in bill_data:
+        bill.round_off = float(bill_data.get("round_off") or 0.0)
+
     if "items" in bill_data:
-        # Clearing relationship list triggers orphan deletion via delete-orphan cascade
-        bill.items.clear()
+        # 1. Restore previous stock & remove old SALE_OUT movements for this bill
+        for old_item in bill.items:
+            old_qty = int(old_item.quantity or 0)
+            if old_item.product_id and old_qty > 0:
+                old_product = session.exec(
+                    select(Product).where(Product.id == old_item.product_id).with_for_update()
+                ).first()
+                if old_product:
+                    old_product.current_stock = int(old_product.current_stock or 0) + old_qty
+                    session.add(old_product)
 
+        old_movements = session.exec(
+            select(StockMovement).where(
+                StockMovement.reference_type == "BILL",
+                StockMovement.reference_id == old_ref_no,
+                StockMovement.movement_type == "SALE_OUT",
+            )
+        ).all()
+        for mov in old_movements:
+            session.delete(mov)
+
+        bill.items.clear()
+        session.flush()
+
+        # 2. Deduct updated quantities & insert fresh BillItems + StockMovements
         items_payload = bill_data.get("items", [])
         for item in items_payload:
-            # Supports both price_per_unit and frontend camelCase pricePerUnit
+            product_id = item.get("product_id")
+            qty = int(item.get("quantity") or 0)
             price = (
                 item.get("price_per_unit")
                 if "price_per_unit" in item
                 else item.get("pricePerUnit", 0.0)
             )
 
+            if product_id and qty > 0:
+                product = session.exec(
+                    select(Product).where(Product.id == product_id).with_for_update()
+                ).first()
+                if not product:
+                    raise HTTPException(status_code=404, detail=f"Product ID {product_id} not found.")
+
+                available_stock = int(product.current_stock or 0)
+                if available_stock < qty:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Insufficient stock for '{product.name}' (Available: {available_stock}, Requested: {qty})."
+                    )
+
+                product.current_stock = available_stock - qty
+                session.add(product)
+
+                movement = StockMovement(
+                    product_id=product_id,
+                    movement_type="SALE_OUT",
+                    quantity=qty,
+                    unit_price=price,
+                    is_sellable=1,
+                    reference_type="BILL",
+                    reference_id=bill_ref_no,
+                    reason=f"Updated Tax Invoice {bill_ref_no}",
+                )
+                session.add(movement)
+
             bill_item = BillItem(
                 bill_refrence_number=bill_ref_no,
+                product_id=product_id,
                 name=item.get("name"),
                 hsn=item.get("hsn"),
-                quantity=item.get("quantity", 0),
+                quantity=qty,
                 unit=item.get("unit"),
                 price_per_unit=price,
             )
@@ -1109,6 +1265,104 @@ def update_bill_status(
     session.refresh(db_bill)
     return db_bill
 
+def update_bill_status_status(
+    session: Session, db_bill: Bill, status_update: BillStatusStatusUpdate
+) -> Bill:
+    """Update only the bill_status attribute of an existing bill record."""
+    db_bill.bill_status = status_update.bill_status
+    session.add(db_bill)
+    session.commit()
+    session.refresh(db_bill)
+    return db_bill
+
+def process_customer_product_return(
+    session: Session, return_req: ProductReturnRequest
+) -> dict:
+    # 1. Fetch & validate BillItem
+    bill_item = session.exec(
+        select(BillItem)
+        .where(BillItem.id == return_req.bill_item_id)
+        .with_for_update()
+    ).first()
+
+    if not bill_item:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Bill item ID {return_req.bill_item_id} not found.",
+        )
+
+    if bill_item.product_id != return_req.product_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Product ID does not match the selected bill line item.",
+        )
+
+    # 2. Check previously returned quantity for this bill & product
+    already_returned = session.exec(
+        select(func.coalesce(func.sum(StockMovement.quantity), 0)).where(
+            StockMovement.reference_type == "BILL_RETURN",
+            StockMovement.reference_id == bill_item.bill_refrence_number,
+            StockMovement.product_id == return_req.product_id,
+            StockMovement.movement_type == "CUSTOMER_RETURN",
+        )
+    ).one()
+
+    max_returnable = int(bill_item.quantity or 0) - int(already_returned or 0)
+    if return_req.return_quantity > max_returnable:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Cannot return {return_req.return_quantity} unit(s) of '{bill_item.name}'. "
+                f"Maximum returnable quantity remaining: {max_returnable}."
+            ),
+        )
+
+    # 3. Lock Product row and update stock based on condition (sellable vs damaged)
+    product = session.exec(
+        select(Product).where(Product.id == return_req.product_id).with_for_update()
+    ).first()
+
+    if not product:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Product ID {return_req.product_id} not found.",
+        )
+
+    if return_req.is_sellable:
+        product.current_stock = int(product.current_stock or 0) + return_req.return_quantity
+    else:
+        product.damaged_stock = int(product.damaged_stock or 0) + return_req.return_quantity
+
+    session.add(product)
+
+    # 4. Log CUSTOMER_RETURN in `stock_movements`
+    movement = StockMovement(
+        product_id=return_req.product_id,
+        movement_type="CUSTOMER_RETURN",
+        quantity=return_req.return_quantity,
+        unit_price=bill_item.price_per_unit,
+        is_sellable=1 if return_req.is_sellable else 0,
+        reference_type="BILL_RETURN",
+        reference_id=bill_item.bill_refrence_number,
+        reason=return_req.reason
+        or f"Customer return against Invoice {bill_item.bill_refrence_number}",
+    )
+    session.add(movement)
+
+    # 5. Atomic commit
+    session.commit()
+    session.refresh(product)
+
+    return {
+        "bill_refrence_number": bill_item.bill_refrence_number,
+        "bill_item_id": bill_item.id,
+        "product_id": product.id,
+        "product_name": product.name,
+        "returned_quantity": return_req.return_quantity,
+        "is_sellable": return_req.is_sellable,
+        "updated_current_stock": product.current_stock,
+        "updated_damaged_stock": product.damaged_stock,
+    }
 
 def get_all_bills(session: Session, skip: int = 0, limit: int = 100) -> List[Bill]:
     """
@@ -3135,3 +3389,397 @@ def notify_admin_and_assignee(
 
     for uid in user_ids:
         insert_notification(db, uid, n_type, title, message, payload, priority)
+
+
+
+
+# ==========================================
+# PRODUCT CRUD
+# ==========================================
+
+def get_all_products(db: Session) -> List[models.Product]:
+    return db.query(models.Product).order_by(models.Product.id.desc()).all()
+
+
+def create_product(db: Session, data: dict) -> models.Product:
+    product = models.Product(
+        name=data["name"],
+        hsn=data.get("hsn"),
+        unit=data.get("unit", "pcs"),
+        purchase_price=Decimal(str(data.get("purchase_price", 0))),
+        selling_price=Decimal(str(data.get("selling_price", 0))),
+        current_stock=int(data.get("current_stock", 0)),
+        damaged_stock=int(data.get("damaged_stock", 0)),
+        reorder_level=int(data.get("reorder_level", 5)),
+        status=data.get("status", "ACTIVE"),
+    )
+    db.add(product)
+    db.commit()
+    db.refresh(product)
+    return product
+
+
+def update_product(db: Session, product_id: int, data: dict) -> models.Product:
+    product = db.query(models.Product).filter(models.Product.id == product_id).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    for field in ["name", "hsn", "unit", "purchase_price", "selling_price", "reorder_level", "status"]:
+        if field in data and data[field] is not None:
+            setattr(product, field, data[field])
+
+    db.commit()
+    db.refresh(product)
+    return product
+
+
+def update_product_status(db: Session, product_id: int, status: str) -> models.Product:
+    product = db.query(models.Product).filter(models.Product.id == product_id).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    product.status = status
+    db.commit()
+    db.refresh(product)
+    return product
+
+
+def delete_product(db: Session, product_id: int):
+    product = db.query(models.Product).filter(models.Product.id == product_id).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    # Prevent deleting products that already have stock history
+    has_movements = (
+        db.query(models.StockMovement)
+        .filter(models.StockMovement.product_id == product_id)
+        .first()
+    )
+    if has_movements:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete product with existing stock history. Set status to DISCONTINUED instead.",
+        )
+
+    db.delete(product)
+    db.commit()
+    return {"message": "Product deleted"}
+
+
+# ==========================================
+# STOCK MOVEMENTS (IN / OUT / RETURNS)
+# ==========================================
+
+def get_all_movements(db: Session) -> List[dict]:
+    rows = (
+        db.query(
+            models.StockMovement,
+            models.Product.name.label("product_name"),
+            models.PurchaseBill.bill_number,
+            models.PurchaseBill.bill_file_path,
+        )
+        .join(models.Product, models.StockMovement.product_id == models.Product.id)
+        .outerjoin(
+            models.PurchaseBill,
+            (models.StockMovement.reference_type == "PURCHASE_BILL")
+            & (models.StockMovement.reference_id == models.PurchaseBill.bill_number),
+        )
+        .order_by(models.StockMovement.created_at.desc())
+        .all()
+    )
+
+    result = []
+    for mov, product_name, bill_number, bill_file_path in rows:
+        result.append({
+            "id": mov.id,
+            "product_id": mov.product_id,
+            "product_name": product_name,
+            "movement_type": mov.movement_type,
+            "quantity": mov.quantity,
+            "unit_price": float(mov.unit_price or 0),
+            "is_sellable": mov.is_sellable,
+            "reference_type": mov.reference_type,
+            "reference_id": mov.reference_id,
+            "bill_number": bill_number,
+            "bill_file_path": bill_file_path,
+            "reason": mov.reason,
+            "created_at": mov.created_at.isoformat() if mov.created_at else None,
+        })
+    return result
+
+
+def record_stock_movement(
+    db: Session,
+    product_id: int,
+    movement_type: str,
+    quantity: int,
+    unit_price: Decimal,
+    reference_type: str,
+    reference_id: str,
+    is_sellable: bool = True,
+    bill_number: Optional[str] = None,
+    supplier_name: Optional[str] = None,
+    bill_file_path: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> models.StockMovement:
+    if quantity <= 0:
+        raise HTTPException(status_code=400, detail="Quantity must be greater than 0")
+
+    # Lock product row for concurrency safety
+    product = (
+        db.query(models.Product)
+        .filter(models.Product.id == product_id)
+        .with_for_update()
+        .first()
+    )
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    line_total = Decimal(quantity) * unit_price
+
+    # 1. Handle Incoming Stock (PURCHASE_IN)
+    if movement_type == "PURCHASE_IN":
+        effective_bill_no = bill_number or reference_id
+        if not effective_bill_no:
+            raise HTTPException(status_code=400, detail="Bill number is required for incoming stock")
+
+        purchase_bill = (
+            db.query(models.PurchaseBill)
+            .filter(models.PurchaseBill.bill_number == effective_bill_no)
+            .first()
+        )
+        if purchase_bill:
+            purchase_bill.total_amount = Decimal(str(purchase_bill.total_amount)) + line_total
+            if bill_file_path:
+                purchase_bill.bill_file_path = bill_file_path
+        else:
+            purchase_bill = models.PurchaseBill(
+                bill_number=effective_bill_no,
+                supplier_name=supplier_name,
+                bill_file_path=bill_file_path,
+                total_amount=line_total,
+                status="RECEIVED",
+            )
+            db.add(purchase_bill)
+
+        product.current_stock += quantity
+        product.purchase_price = unit_price  # Update latest purchase price
+        reference_type = "PURCHASE_BILL"
+        reference_id = effective_bill_no
+
+    # 2. Handle Outgoing Stock (SALE_OUT)
+    elif movement_type == "SALE_OUT":
+        if product.current_stock < quantity:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient stock for {product.name}. Available: {product.current_stock}",
+            )
+        product.current_stock -= quantity
+        reference_type = "SALES_BILL"
+
+    # 3. Handle Customer Return (CUSTOMER_RETURN)
+    elif movement_type == "CUSTOMER_RETURN":
+        if is_sellable:
+            product.current_stock += quantity
+        else:
+            product.damaged_stock += quantity
+        reference_type = "SALES_BILL"
+
+    # 4. Handle Supplier Return (SUPPLIER_RETURN)
+    elif movement_type == "SUPPLIER_RETURN":
+        if product.current_stock < quantity:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot return {quantity} units; only {product.current_stock} in sellable stock",
+            )
+        product.current_stock -= quantity
+        reference_type = "PURCHASE_BILL"
+
+    # 5. Handle Damage / Loss Write-off (DAMAGE_ADJUSTMENT)
+    elif movement_type == "DAMAGE_ADJUSTMENT":
+        if product.current_stock < quantity:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot write off {quantity} units; only {product.current_stock} in stock",
+            )
+        product.current_stock -= quantity
+        product.damaged_stock += quantity
+        reference_type = "MANUAL"
+
+    else:
+        raise HTTPException(status_code=400, detail=f"Invalid movement_type: {movement_type}")
+
+    # Insert immutable ledger entry
+    movement = models.StockMovement(
+        product_id=product_id,
+        movement_type=movement_type,
+        quantity=quantity,
+        unit_price=unit_price,
+        is_sellable=is_sellable,
+        reference_type=reference_type,
+        reference_id=reference_id or "N/A",
+        reason=reason,
+    )
+    db.add(movement)
+    db.commit()
+    db.refresh(movement)
+    return movement
+
+def get_product_hsn_by_id(db: Session, product_id: int) -> Optional[dict]:
+    product = db.exec(
+        select(models.Product).where(models.Product.id == product_id)
+    ).first()
+
+    if not product:
+        return None
+
+    # Supports comma-separated multiple HSNs if stored on the product row, or single HSN
+    hsn_list: List[str] = []
+    if product.hsn:
+        hsn_list = [h.strip() for h in str(product.hsn).split(",") if h.strip()]
+
+    return {
+        "product_id": product.id,
+        "product_name": product.name,
+        "hsn": product.hsn or "",
+        "hsn_list": hsn_list,
+    }
+
+
+def get_hsn_map_by_product_ids(db: Session, product_ids: List[int]) -> Dict[int, str]:
+    clean_ids = list({int(pid) for pid in product_ids if pid is not None})
+    if not clean_ids:
+        return {}
+
+    products = db.exec(
+        select(models.Product).where(models.Product.id.in_(clean_ids))
+    ).all()
+
+    return {int(p.id): (p.hsn or "") for p in products if p.id is not None}
+
+
+
+
+
+def get_accurate_accounts_metrics(session: Session) -> dict:
+    # 1. Total Cleared Income (Actual Cash/Bank Received)
+    cleared_payments = session.exec(
+        select(func.coalesce(func.sum(ProjectPayment.amount), 0)).where(
+            func.lower(ProjectPayment.payment_status).in_(["paid", "completed", "cleared"])
+        )
+    ).one()
+
+    # 2. Inventory Purchase Outflows (PURCHASE_IN from stock_movements)
+    stock_purchases = session.exec(
+        select(
+            func.coalesce(func.sum(StockMovement.quantity * StockMovement.unit_price), 0)
+        ).where(StockMovement.movement_type == "PURCHASE_IN")
+    ).one()
+
+    # 3. Customer Return Credits (CUSTOMER_RETURN from stock_movements)
+    customer_returns = session.exec(
+        select(
+            func.coalesce(func.sum(StockMovement.quantity * StockMovement.unit_price), 0)
+        ).where(StockMovement.movement_type == "CUSTOMER_RETURN")
+    ).one()
+
+    # 4. Total Billed Value (uses final rounded total_amount on bills)
+    total_billed = session.exec(
+        select(func.coalesce(func.sum(Bill.total_amount), 0))
+    ).one()
+
+    # Add your existing project_expenses + employee_payouts queries here:
+    other_expenses = 0.0  # replace with your existing expense sum
+
+    total_income = round(float(cleared_payments or 0), 2)
+    total_expenses = round(
+        float(other_expenses) + float(stock_purchases or 0) + float(customer_returns or 0),
+        2,
+    )
+    net_profit = round(total_income - total_expenses, 2)
+    pending_receivables = round(
+        max(0.0, float(total_billed or 0) - total_income - float(customer_returns or 0)),
+        2,
+    )
+
+    return {
+        "total_income": total_income,
+        "total_expenses": total_expenses,
+        "net_profit": net_profit,
+        "pending_receivables": pending_receivables,
+    }
+
+
+def get_unified_ledger(
+    session: Session,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    entries: list[dict] = []
+
+    # A. Client Payments -> Income
+    payments = session.exec(select(ProjectPayment)).all()
+    for p in payments:
+        status_lower = (p.payment_status or "").lower()
+        entries.append({
+            "id": f"PAY-{p.id}",
+            "date": str(p.transaction_date),
+            "title": p.description or f"Client Payment ({p.transaction_type or 'Receipt'})",
+            "party_name": getattr(p, "client_name", None),
+            "source": "Client Payment",
+            "reference_id": p.transaction_id or p.project_id,
+            "type": "Income",
+            "status": "Paid" if status_lower in ("paid", "completed", "cleared") else "Pending",
+            "amount": round(float(p.amount or 0), 2),
+        })
+
+    # B. Stock Movements (PURCHASE_IN & CUSTOMER_RETURN) -> Expense / Credit Outflow
+    movements = session.exec(
+        select(StockMovement).where(
+            StockMovement.movement_type.in_(["PURCHASE_IN", "CUSTOMER_RETURN"])
+        )
+    ).all()
+    for m in movements:
+        line_total = round(float(m.quantity or 0) * float(m.unit_price or 0), 2)
+        if line_total <= 0:
+            continue
+        is_return = m.movement_type == "CUSTOMER_RETURN"
+        entries.append({
+            "id": f"STK-{m.id}",
+            "date": m.created_at.isoformat() if m.created_at else datetime.utcnow().isoformat(),
+            "title": (
+                f"Customer Product Return ({m.quantity} units)"
+                if is_return
+                else f"Inventory Stock Purchase ({m.quantity} units)"
+            ),
+            "party_name": None,
+            "source": "Sales Return" if is_return else "Inventory Purchase",
+            "reference_id": m.reference_id,
+            "type": "Expense",
+            "status": "Completed",
+            "amount": line_total,
+        })
+
+    # C. Append your existing Project Expenses & Employee Payouts here...
+
+    # Optional date filtering
+    if start_date:
+        entries = [e for e in entries if e["date"][:10] >= start_date]
+    if end_date:
+        entries = [e for e in entries if e["date"][:10] <= end_date]
+
+    # Sort chronologically ascending first to compute accurate running balance, then reverse for display
+    entries.sort(key=lambda x: x["date"])
+    running_balance = 0.0
+    for e in entries:
+        # Only cleared/completed transactions affect actual cash running balance
+        if e["status"].lower() in ("paid", "completed", "cleared"):
+            if e["type"] == "Income":
+                running_balance += e["amount"]
+            else:
+                running_balance -= e["amount"]
+        e["running_balance"] = round(running_balance, 2)
+
+    entries.reverse()
+    return entries[:limit]

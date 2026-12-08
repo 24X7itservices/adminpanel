@@ -2,10 +2,10 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import List, Optional, Union
 import uuid
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 from pydantic import EmailStr
 from sqlmodel import Field, Relationship, SQLModel
-from sqlalchemy.dialects.mysql import ENUM
+from sqlalchemy.dialects.mysql import BIGINT, ENUM
 from sqlalchemy import (
     DateTime,
     UniqueConstraint,
@@ -206,12 +206,41 @@ class NewPassword(SQLModel):
 # PRODUCT MODELS
 # ==========================================
 
-class Product(SQLModel, table=True):
-    __tablename__: str = "products"
+# class Product(SQLModel, table=True):
+#     __tablename__: str = "products"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
-    name: str
-    price: float
+#     id: Optional[int] = Field(default=None, primary_key=True)
+#     name: str
+#     price: float
+
+
+class Product(SQLModel, table=True):
+    __tablename__ = "products"
+
+    id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BIGINT(unsigned=True), primary_key=True, autoincrement=True),
+    )
+    name: str = Field(max_length=255, index=True)
+    hsn: Optional[str] = Field(default=None, max_length=20)
+    unit: str = Field(default="pcs", max_length=50)
+    purchase_price: Decimal = Field(default=Decimal("0.00"), max_digits=10, decimal_places=2)
+    selling_price: Decimal = Field(default=Decimal("0.00"), max_digits=10, decimal_places=2)
+    current_stock: int = Field(default=0)
+    damaged_stock: int = Field(default=0)
+    reorder_level: int = Field(default=5)
+    status: str = Field(default="ACTIVE", max_length=20)
+    created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+    updated_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+
+
+class ProductHsnResponse(BaseModel):
+    product_id: int
+    product_name: Optional[str] = None
+    hsn: Optional[str] = None
+    hsn_list: List[str] = []
+
+    model_config = ConfigDict(from_attributes=True)
 
 # ==========================================
 # QUOTATION MODELS
@@ -237,12 +266,21 @@ class Quotation(SQLModel, table=True):
     )
     projects: List["Project"] = Relationship(back_populates="quotation")
 
+
 class QuotationProduct(SQLModel, table=True):
     __tablename__ = "quotation_products"
 
     id: Optional[int] = Field(default=None, primary_key=True)
     quotation_reference_number: str = Field(
         foreign_key="quotations.quotation_reference_number"
+    )
+    product_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            BIGINT(unsigned=True),
+            ForeignKey("products.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
     )
 
     product_name: str
@@ -254,14 +292,17 @@ class QuotationProduct(SQLModel, table=True):
 
     quotation: Optional[Quotation] = Relationship(back_populates="products")
 
+
 class QuotationProductRead(SQLModel):
     id: Optional[int] = None
+    product_id: Optional[int] = None
     product_name: str
     quantity: int
     unit: str
     price: Decimal
     gst: Decimal
     total: Decimal
+
 
 class QuotationReadWithProducts(SQLModel):
     id: Optional[int] = None
@@ -276,13 +317,16 @@ class QuotationReadWithProducts(SQLModel):
     quotation_status: str
     products: List[QuotationProductRead] = Field(default_factory=list)
 
+
 class QuotationItemCreate(SQLModel):
+    product_id: Optional[int] = None
     itemDescription: str
     unit: str
     qty: int
     rate: Decimal
     gst: Decimal
     total: Decimal
+
 
 class QuotationCreateRequest(SQLModel):
     refNo: str
@@ -297,8 +341,10 @@ class QuotationCreateRequest(SQLModel):
     quotation_for: Optional[str] = None
     quotation_status: str
 
+
 class QuotationStatusUpdate(BaseModel):
     quotation_status: str
+
 
 class QuotationRead(BaseModel):
     id: int
@@ -313,6 +359,7 @@ class QuotationRead(BaseModel):
     created_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
 
 # ==========================================
 # CONTACT & QUOTATION REQUEST MODELS
@@ -805,6 +852,16 @@ class ProjectFullDetailsPublic(ProjectPublic):
     payments: List[ProjectPaymentPublic] = Field(default_factory=list)
     followups: List[ProjectFollowupPublic] = Field(default_factory=list)
     project_employees: List[ProjectEmployeeDetailPublic] = Field(default_factory=list)
+    bills: List[BillRead] = Field(default_factory=list)
+
+    # Financial Summary Fields
+    total_bill_value: float = 0.0
+    total_bill_discount: float = 0.0
+    total_bill_roundoff: float = 0.0
+    total_product_cost: float = 0.0
+    total_project_expense: float = 0.0
+    total_commission_cost: float = 0.0
+    net_estimated_profit: float = 0.0
 
 class ProjectRoundupUpdate(SQLModel):
     roundup: float = Field(
@@ -1002,6 +1059,7 @@ class BillItemBase(SQLModel):
         ondelete="CASCADE",
         max_length=255,
     )
+    product_id: Optional[int] = Field(default=None, foreign_key="products.id")
     name: str = Field(max_length=255)
     hsn: str = Field(max_length=50)
     quantity: int = Field(default=0, ge=0)
@@ -1014,6 +1072,7 @@ class BillItem(BillItemBase, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
     bill_refrence_number: str = Field(foreign_key="bills.bill_refrence_number")
+    product_id: Optional[int] = Field(default=None, foreign_key="products.id")
     name: str
     hsn: str
     quantity: int = Field(default=0)
@@ -1029,6 +1088,7 @@ class BillItem(BillItemBase, table=True):
 class BillItemPublic(BaseModel):
     id: int
     bill_refrence_number: str
+    product_id: Optional[int] = None
     name: str
     hsn: str
     quantity: int
@@ -1067,6 +1127,8 @@ class BillFullResponse(BaseModel):
     url_call: Optional[str] = None
     place_of_supply: Optional[str] = None
     discount: float
+    bill_status: Optional[str] = None
+    round_off: Optional[float] = None
 
     items: List[BillItemPublic] = []
     # Maps 'client' relationship from DB model to 'clientDetails' in JSON response
@@ -1093,7 +1155,7 @@ class BillBase(SQLModel):
     url_call: str = Field(max_length=255)
     place_of_supply: str = Field(max_length=255)
     discount: float = Field(default=0.0)
-
+    round_off: Optional[float] = Field(default=0.0)
 class Bill(SQLModel, table=True):
     __tablename__: str = "bills"
 
@@ -1108,7 +1170,9 @@ class Bill(SQLModel, table=True):
     created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
     url_call: str = Field(max_length=100, unique=True, index=True)
     place_of_supply: str = Field(max_length=100, unique=True, index=True)
-    discount: float = Field(default=0.0)
+    discount: Optional[float] = Field(default=0.0)
+    round_off: Optional[float] = Field(default=0.0)
+    bill_status: Optional[str] = Field(default=None, max_length=50)
 
     items: List["BillItem"] = Relationship(
         back_populates="bill", sa_relationship_kwargs={"cascade": "all, delete-orphan"}
@@ -1137,6 +1201,9 @@ class BillWithItemsPublic(BillBase):
 class BillStatusUpdate(SQLModel):
     status: str = Field(..., max_length=50, description="Updated status, e.g., 'paid', 'partially_paid', 'unpaid', 'cancelled'")
 
+class BillStatusStatusUpdate(SQLModel):
+    bill_status: str = Field(..., max_length=100, description="Bill status, e.g., 'Closed'")
+
 class BillItemRead(BaseModel):
     id: int
     bill_refrence_number: str
@@ -1157,6 +1224,7 @@ class BillRead(BillBase):
     status: Optional[str] = "unpaid"
     place_of_supply: Optional[str] = None
     discount: Optional[float] = 0.0
+    round_off: Optional[float] = 0.0
     url_call: Optional[str] = None
     created_at: Optional[datetime] = None
     items: List[BillItemRead] = []
@@ -1176,7 +1244,6 @@ class BillTaxItemReport(BaseModel):
     status: str
 
     model_config = ConfigDict(from_attributes=True)
-
 
 class BillTaxReportSummary(BaseModel):
     total_taxable_value: float
@@ -1999,3 +2066,93 @@ class NoteCreateSchema(BaseModel):
     message: str
     is_internal_note: bool = False
 
+# ============================================================
+# Stock and Product Models Begin
+# ============================================================
+
+class Product(Base):
+    __tablename__ = "products"
+
+    id = Column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    name = Column(String(255), nullable=False)
+    hsn = Column(String(20), nullable=True)
+    unit = Column(String(20), default="pcs")
+    purchase_price = Column(Numeric(12, 2), default=0.00)
+    selling_price = Column(Numeric(12, 2), default=0.00)
+    current_stock = Column(Integer, nullable=False, default=0)
+    damaged_stock = Column(Integer, nullable=False, default=0)
+    reorder_level = Column(Integer, default=5)
+    status = Column(String(30), default="ACTIVE")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    movements = relationship("StockMovement", back_populates="product")
+
+
+class PurchaseBill(Base):
+    __tablename__ = "purchase_bills"
+
+    id = Column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    bill_number = Column(String(100), nullable=False, unique=True)
+    supplier_name = Column(String(200), nullable=True)
+    bill_file_path = Column(Text, nullable=True)
+    total_amount = Column(Numeric(12, 2), nullable=False, default=0.00)
+    status = Column(String(30), default="RECEIVED")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StockMovement(Base):
+    __tablename__ = "stock_movements"
+
+    id = Column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    product_id = Column(
+        BIGINT(unsigned=True),
+        ForeignKey("products.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    movement_type = Column(String(25), nullable=False)
+    # Allowed: PURCHASE_IN, SALE_OUT, CUSTOMER_RETURN, SUPPLIER_RETURN, DAMAGE_ADJUSTMENT
+    quantity = Column(Integer, nullable=False)
+    unit_price = Column(Numeric(12, 2), default=0.00)
+    is_sellable = Column(Boolean, default=True)
+    reference_type = Column(String(30), nullable=False)  # PURCHASE_BILL, SALES_BILL, MANUAL
+    reference_id = Column(String(100), nullable=False)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    product = relationship("Product", back_populates="movements")
+
+
+class ProductCreate(BaseModel):
+    name: str
+    hsn: Optional[str] = None
+    unit: str = "pcs"
+    purchase_price: float = 0.0
+    selling_price: float = 0.0
+    current_stock: int = 0
+    damaged_stock: int = 0
+    reorder_level: int = 5
+    status: str = "ACTIVE"
+
+
+class ProductUpdate(BaseModel):
+    name: Optional[str] = None
+    hsn: Optional[str] = None
+    unit: Optional[str] = None
+    purchase_price: Optional[float] = None
+    selling_price: Optional[float] = None
+    reorder_level: Optional[int] = None
+    status: Optional[str] = None
+
+
+class StatusUpdate(BaseModel):
+    status: str
+
+class ProductReturnRequest(BaseModel):
+    bill_item_id: int
+    bill_refrence_number: str
+    product_id: int
+    return_quantity: int = PydanticField(..., gt=0, description="Must be at least 1")
+    is_sellable: bool = True  # True -> restores current_stock; False -> increments damaged_stock
+    reason: Optional[str] = None
