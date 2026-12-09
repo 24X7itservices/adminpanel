@@ -38,7 +38,7 @@ from app.core.refrenceNumber import (
     generate_job_id,
     generate_training_id
 )
-from app.models import BillStatusStatusUpdate, ProductHsnResponse, ProductReturnRequest, ProductUpdate, QuotationStatusUpdate, StatusUpdate, UserCreate
+from app.models import BillStatusStatusUpdate, ProductHsnResponse, ProductReturnRequest, ProductUpdate, QuotationStatusUpdate, StatusUpdate, UserCreate, VendorPaymentCreate
 from app.models import (
     Quotation,
     QuotationProduct,
@@ -2371,6 +2371,24 @@ def read_project_full_details(project_id: str, db: SessionDep):
 
     return response_data
 
+@app.get(
+    "/bills/{bill_ref_number:path}/returns",
+    response_model=dict,
+    tags=["Bills"],
+    summary="Get product return history for a bill",
+)
+def get_bill_returns_route(
+    bill_ref_number: str,
+    session: SessionDep,
+    current_user: CurrentUser,
+):
+    returns_list = crud.get_bill_return_history(session, bill_ref_number)
+    encrypted_data = security.encrypt_form_data(jsonable_encoder(returns_list))
+    return {
+        "status": 200,
+        "data": encrypted_data,
+    }
+
 
 @app.get("/projects/", response_model=List[ProjectPublic], tags=["project"])
 def read_all_projects(
@@ -4133,3 +4151,102 @@ def fetch_product_hsn(product_id: int, db: SessionDep):
     if not result:
         raise HTTPException(status_code=404, detail=f"Product with id {product_id} not found")
     return result
+
+@app.get(
+    "/vendor-bills",
+    response_model=dict,
+    tags=["Inventory"],
+    summary="List vendor purchase bills with paid and remaining balances",
+)
+def get_vendor_bills_route(
+    session: SessionDep,
+    current_user: CurrentUser,
+):
+    data = crud.get_vendor_bills_summary(session)
+    encrypted_data = security.encrypt_form_data(jsonable_encoder(data))
+    return {"status": 200, "data": encrypted_data}
+
+
+@app.post(
+    "/vendor-bills/pay",
+    response_model=dict,
+    tags=["Inventory"],
+    summary="Record a payment against a vendor purchase bill",
+)
+def pay_vendor_bill_route(
+    envelope: EncryptedFormEnvelope,
+    session: SessionDep,
+    current_user: CurrentUser,
+):
+    decrypted = security.decrypt_form_data(envelope.model_dump())
+    if not decrypted:
+        raise HTTPException(
+            status_code=400,
+            detail="Security verification failed. Invalid encryption envelope.",
+        )
+
+    try:
+        req = VendorPaymentCreate(**decrypted)
+        result = crud.record_vendor_bill_payment(session, req)
+        encrypted_data = security.encrypt_form_data(jsonable_encoder(result))
+        return {
+            "status": 200,
+            "message": "Vendor payment recorded successfully",
+            "data": encrypted_data,
+        }
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record vendor payment: {str(e)}",
+        )
+
+
+@app.post(
+    "/stock-movements/purchase-bill",
+    response_model=dict,
+    tags=["Inventory"],
+    summary="Record a multi-item vendor purchase bill and restock inventory",
+)
+async def create_purchase_bill_stock_route(
+    session: SessionDep,
+    current_user: CurrentUser,
+    bill_number: str = Form(...),
+    items_json: str = Form(...),
+    supplier_name: Optional[str] = Form(None),
+    reason: Optional[str] = Form(None),
+    bill_file: Optional[UploadFile] = File(None),
+):
+    try:
+        items = json.loads(items_json)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid items payload format.")
+
+    purchase_stock_bill_url: Optional[str] = None
+    if bill_file and bill_file.filename:
+        saved_file_path = save_uploaded_file(bill_file, "", "uploads/purchase_stock_bill")
+        if saved_file_path:
+            purchase_stock_bill_url = f"{settings.BASE_URL}/{saved_file_path}"
+
+    try:
+        result = crud.record_multi_item_purchase_in(
+            session=session,
+            bill_number=bill_number,
+            supplier_name=supplier_name,
+            items=items,
+            bill_file_path=purchase_stock_bill_url,
+            reason=reason,
+        )
+        return {"status": 200, "message": "Vendor purchase bill recorded", "data": result}
+    except HTTPException:
+        session.rollback()
+        raise
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record purchase bill: {str(e)}",
+        )

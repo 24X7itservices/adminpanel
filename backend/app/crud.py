@@ -105,7 +105,7 @@ from app.models import User, QuotationRequest
 from app.core import security
 from app.core.config import settings
 from datetime import timedelta
-from .models import BillStatusStatusUpdate, ProductReturnRequest, ProductReturnRequest, UserSession, TokenResponse
+from .models import BillStatusStatusUpdate, ProductReturnRequest, ProductReturnRequest, UserSession, TokenResponse, VendorPayment, VendorPaymentCreate
 from datetime import datetime, timedelta, timezone
 
 SECRET_KEY = settings.SECRET_KEY
@@ -3783,3 +3783,219 @@ def get_unified_ledger(
 
     entries.reverse()
     return entries[:limit]
+
+
+
+def get_bill_return_history(session: Session, bill_refrence_number: str) -> list[dict]:
+    slash_ref = bill_refrence_number.replace("_", "/")
+    underscore_ref = bill_refrence_number.replace("/", "_")
+
+    rows = session.exec(
+        select(StockMovement, Product)
+        .join(Product, StockMovement.product_id == Product.id)
+        .where(
+            StockMovement.movement_type == "CUSTOMER_RETURN",
+            or_(
+                StockMovement.reference_id == bill_refrence_number,
+                StockMovement.reference_id == slash_ref,
+                StockMovement.reference_id == underscore_ref,
+            ),
+        )
+        .order_by(StockMovement.created_at.desc())
+    ).all()
+
+    return [
+        {
+            "id": movement.id,
+            "product_id": movement.product_id,
+            "product_name": product.name,
+            "unit": product.unit,
+            "quantity": int(movement.quantity or 0),
+            "unit_price": float(movement.unit_price or 0),
+            "total_refund_value": round(
+                float(movement.quantity or 0) * float(movement.unit_price or 0), 2
+            ),
+            "is_sellable": bool(movement.is_sellable),
+            "reason": movement.reason or "",
+            "created_at": movement.created_at.isoformat() if movement.created_at else None,
+        }
+        for movement, product in rows
+    ]
+
+
+def get_vendor_bills_summary(session: Session) -> list[dict]:
+    # 1. Fetch all PURCHASE_IN stock movements joined with Product
+    rows = session.exec(
+        select(StockMovement, Product)
+        .join(Product, StockMovement.product_id == Product.id)
+        .where(StockMovement.movement_type == "PURCHASE_IN")
+        .order_by(StockMovement.created_at.desc())
+    ).all()
+
+    # 2. Fetch all vendor payments grouped by bill_number
+    payment_rows = session.exec(
+        select(VendorPayment).order_by(VendorPayment.payment_date.desc(), VendorPayment.id.desc())
+    ).all()
+
+    payments_by_bill: dict[str, list[dict]] = {}
+    paid_sum_by_bill: dict[str, float] = {}
+
+    for p in payment_rows:
+        key = (p.bill_number or "").strip()
+        if not key:
+            continue
+        amt = float(p.amount or 0)
+        paid_sum_by_bill[key] = round(paid_sum_by_bill.get(key, 0.0) + amt, 2)
+        payments_by_bill.setdefault(key, []).append({
+            "id": p.id,
+            "bill_number": p.bill_number,
+            "supplier_name": p.supplier_name,
+            "amount": round(amt, 2),
+            "payment_mode": p.payment_mode,
+            "transaction_id": p.transaction_id,
+            "payment_date": str(p.payment_date),
+            "notes": p.notes,
+        })
+
+    # 3. Group PURCHASE_IN rows by bill_number / reference_id
+    bills_map: dict[str, dict] = {}
+    for mov, prod in rows:
+        bill_no = (getattr(mov, "bill_number", None) or mov.reference_id or f"MOV-{mov.id}").strip()
+        line_total = round(float(mov.quantity or 0) * float(mov.unit_price or 0), 2)
+
+        if bill_no not in bills_map:
+            bills_map[bill_no] = {
+                "bill_number": bill_no,
+                "supplier_name": getattr(mov, "supplier_name", None) or "—",
+                "bill_date": mov.created_at.isoformat() if mov.created_at else None,
+                "bill_file_path": getattr(mov, "bill_file_path", None),
+                "total_amount": 0.0,
+                "items": [],
+            }
+
+        entry = bills_map[bill_no]
+        if entry["supplier_name"] == "—" and getattr(mov, "supplier_name", None):
+            entry["supplier_name"] = mov.supplier_name
+        if not entry["bill_file_path"] and getattr(mov, "bill_file_path", None):
+            entry["bill_file_path"] = mov.bill_file_path
+
+        entry["total_amount"] = round(entry["total_amount"] + line_total, 2)
+        entry["items"].append({
+            "movement_id": mov.id,
+            "product_id": mov.product_id,
+            "product_name": prod.name,
+            "unit": prod.unit,
+            "quantity": int(mov.quantity or 0),
+            "unit_price": round(float(mov.unit_price or 0), 2),
+            "line_total": line_total,
+        })
+
+    # 4. Attach paid_amount, remaining_balance, status, and payment history
+    result: list[dict] = []
+    for bill_no, b in bills_map.items():
+        total_amt = round(b["total_amount"], 2)
+        paid_amt = round(paid_sum_by_bill.get(bill_no, 0.0), 2)
+        remaining = round(max(0.0, total_amt - paid_amt), 2)
+
+        if total_amt > 0 and remaining <= 0:
+            bill_status = "PAID"
+        elif paid_amt > 0:
+            bill_status = "PARTIALLY_PAID"
+        else:
+            bill_status = "UNPAID"
+
+        b["paid_amount"] = paid_amt
+        b["remaining_balance"] = remaining
+        b["status"] = bill_status
+        b["payments"] = payments_by_bill.get(bill_no, [])
+        result.append(b)
+
+    return result
+
+
+def record_vendor_bill_payment(session: Session, req: VendorPaymentCreate) -> dict:
+    bills = get_vendor_bills_summary(session)
+    target = next((b for b in bills if b["bill_number"] == req.bill_number.strip()), None)
+
+    if not target:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Vendor bill '{req.bill_number}' not found.",
+        )
+
+    if req.amount > target["remaining_balance"] + 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment amount (₹{req.amount:.2f}) exceeds remaining balance (₹{target['remaining_balance']:.2f}).",
+        )
+
+    parsed_date = datetime.strptime(req.payment_date[:10], "%Y-%m-%d").date()
+
+    payment = VendorPayment(
+        bill_number=req.bill_number.strip(),
+        supplier_name=req.supplier_name or (target["supplier_name"] if target["supplier_name"] != "—" else None),
+        amount=Decimal(str(round(req.amount, 2))),
+        payment_mode=req.payment_mode or "Bank Transfer",
+        transaction_id=req.transaction_id.strip() if req.transaction_id else None,
+        payment_date=parsed_date,
+        notes=req.notes.strip() if req.notes else None,
+    )
+    session.add(payment)
+    session.commit()
+    session.refresh(payment)
+
+    return {
+        "id": payment.id,
+        "bill_number": payment.bill_number,
+        "amount": float(payment.amount),
+        "payment_date": str(payment.payment_date),
+    }
+
+def record_multi_item_purchase_in(
+    session: Session,
+    bill_number: str,
+    supplier_name: str | None,
+    items: list[dict],
+    bill_file_path: str | None = None,
+    reason: str | None = None,
+) -> dict:
+    clean_bill_no = bill_number.strip()
+    if not clean_bill_no:
+        raise HTTPException(status_code=400, detail="Vendor bill number is required.")
+
+    if not items or len(items) == 0:
+        raise HTTPException(status_code=400, detail="At least one product item is required.")
+
+    created_ids = []
+
+    for idx, item in enumerate(items, start=1):
+        product_id = item.get("product_id")
+        qty = int(item.get("quantity") or 0)
+        unit_price = Decimal(str(item.get("unit_price") or 0))
+
+        if not product_id or qty <= 0 or unit_price < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Row #{idx}: Valid product, quantity (>= 1), and unit price (>= 0) are required.",
+            )
+
+        movement = record_stock_movement(
+            db=session,
+            product_id=int(product_id),
+            movement_type="PURCHASE_IN",
+            quantity=qty,
+            unit_price=unit_price,
+            reference_type="PURCHASE_BILL",
+            reference_id=clean_bill_no,
+            is_sellable=True,
+            bill_number=clean_bill_no,
+            supplier_name=supplier_name.strip() if supplier_name else None,
+            bill_file_path=bill_file_path,
+            reason=reason.strip() if reason else f"Vendor purchase bill {clean_bill_no}",
+        )
+        created_ids.append(movement.id)
+
+    return {
+        "bill_number": clean_bill_no,
+        "items_count": len(created_ids),
+    }

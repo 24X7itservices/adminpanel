@@ -2156,3 +2156,27 @@ class ProductReturnRequest(BaseModel):
     return_quantity: int = PydanticField(..., gt=0, description="Must be at least 1")
     is_sellable: bool = True  # True -> restores current_stock; False -> increments damaged_stock
     reason: Optional[str] = None
+
+
+class VendorPayment(SQLModel, table=True):
+    __tablename__ = "vendor_payments"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bill_number: str = Field(max_length=100, index=True)
+    supplier_name: Optional[str] = Field(default=None, max_length=255)
+    amount: Decimal = Field(default=Decimal("0.00"), max_digits=12, decimal_places=2)
+    payment_mode: Optional[str] = Field(default="Bank Transfer", max_length=50)
+    transaction_id: Optional[str] = Field(default=None, max_length=100)
+    payment_date: date = Field(default_factory=date.today)
+    notes: Optional[str] = Field(default=None)
+    created_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+
+
+class VendorPaymentCreate(BaseModel):
+    bill_number: str
+    supplier_name: Optional[str] = None
+    amount: float = PydanticField(..., gt=0)
+    payment_mode: Optional[str] = "Bank Transfer"
+    transaction_id: Optional[str] = None
+    payment_date: str  # YYYY-MM-DD
+    notes: Optional[str] = None
