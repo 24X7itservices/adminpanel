@@ -105,7 +105,7 @@ from app.models import User, QuotationRequest
 from app.core import security
 from app.core.config import settings
 from datetime import timedelta
-from .models import BillStatusStatusUpdate, ProductReturnRequest, ProductReturnRequest, UserSession, TokenResponse, VendorPayment, VendorPaymentCreate
+from .models import BillStatusStatusUpdate, ClientVault, ClientVaultCreate, ProductReturnRequest, ProductReturnRequest, UserSession, TokenResponse, VendorPayment, VendorPaymentCreate
 from datetime import datetime, timedelta, timezone
 
 SECRET_KEY = settings.SECRET_KEY
@@ -318,6 +318,47 @@ def get_users(
     statement = statement.offset(skip).limit(limit)
     return session.exec(statement).all()
 
+
+def create_client_vault(
+    *,
+    session: Session,
+    vault_in: ClientVaultCreate,
+    created_by: Optional[int] = None,
+) -> ClientVault:
+    # Verify client exists before adding vault entry
+    client = get_user_by_client_employee_id(
+        session=session, client_employee_id=vault_in.client_employee_id
+    )
+    if not client:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Client with ID '{vault_in.client_employee_id}' not found.",
+        )
+
+    db_vault = ClientVault(
+        client_employee_id=vault_in.client_employee_id,
+        username=vault_in.username,
+        password=vault_in.password,  # Stored directly without encryption
+        description=vault_in.description,
+        created_by=created_by,
+    )
+    session.add(db_vault)
+    session.commit()
+    session.refresh(db_vault)
+    return db_vault
+
+
+def get_vaults_by_client_employee_id(
+    *,
+    session: Session,
+    client_employee_id: str,
+) -> list[ClientVault]:
+    statement = (
+        select(ClientVault)
+        .where(ClientVault.client_employee_id == client_employee_id)
+        .order_by(ClientVault.created_at.desc())
+    )
+    return session.exec(statement).all()
 
 def create_quotation(
     *, session: Session, quotation_in: QuotationCreateRequest

@@ -38,7 +38,7 @@ from app.core.refrenceNumber import (
     generate_job_id,
     generate_training_id
 )
-from app.models import BillStatusStatusUpdate, ProductHsnResponse, ProductReturnRequest, ProductUpdate, QuotationStatusUpdate, StatusUpdate, UserCreate, VendorPaymentCreate
+from app.models import BillStatusStatusUpdate, ClientVaultCreate, ProductHsnResponse, ProductReturnRequest, ProductUpdate, QuotationStatusUpdate, StatusUpdate, UserCreate, VendorPaymentCreate
 from app.models import (
     Quotation,
     QuotationProduct,
@@ -871,6 +871,69 @@ async def upload_avatar(
 class EncryptedFormEnvelope(BaseModel):
     formData: dict
 
+
+@app.post(
+    "/add_vault",
+    tags=["Vault"],
+    status_code=status.HTTP_201_CREATED,
+)
+def add_client_vault_route(
+    payload: ClientVaultCreate,
+    db: SessionDep,
+    current_user: CurrentUser,
+):
+    new_vault = crud.create_client_vault(
+        session=db,
+        vault_in=payload,
+        created_by=current_user.id,
+    )
+
+    vault_dict = jsonable_encoder(new_vault)
+    encrypted_data = security.encrypt_form_data(vault_dict)
+
+    if not encrypted_data:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Outbound encryption failed.",
+        )
+
+    return {
+        "status": 201,
+        "message": "Vault credentials added successfully.",
+        "data": encrypted_data,
+    }
+
+
+@app.get(
+    "/get_vault/{client_employee_id}",
+    tags=["Vault"],
+    status_code=status.HTTP_200_OK,
+)
+def get_client_vaults_route(
+    client_employee_id: str,
+    db: SessionDep,
+    current_user: CurrentUser,
+):
+    vaults = crud.get_vaults_by_client_employee_id(
+        session=db,
+        client_employee_id=client_employee_id,
+    )
+
+    vaults_list = jsonable_encoder(vaults)
+    encrypted_data = security.encrypt_form_data({"vaults": vaults_list})
+
+    if not encrypted_data:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Outbound encryption failed.",
+        )
+
+    return {
+        "status": 200,
+        "message": "Vault credentials fetched successfully.",
+        "count": len(vaults_list),
+        "data": encrypted_data,
+    }
 
 # ==========================================
 # QUOTATIONS

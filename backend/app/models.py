@@ -162,6 +162,13 @@ class User(UserBase, table=True):
         back_populates="user",
     )
 
+    vaults: List["ClientVault"] = Relationship(
+        sa_relationship_kwargs={
+            "primaryjoin": "User.client_employee_id == ClientVault.client_employee_id"
+        },
+        back_populates="client",
+    )
+
 class UserWithEmployeeDataPublic(UserBase):
     id: int
     created_at: Optional[datetime] = None
@@ -187,6 +194,55 @@ class UserPublicMinimal(SQLModel):
     client_employee_id: Optional[str] = None
     organisation_name: Optional[str] = None
     gstin: Optional[str] = None
+
+# --- Add to model.py ---
+
+class ClientVaultBase(SQLModel):
+    client_employee_id: str = Field(max_length=255, index=True)
+    username: str = Field(max_length=255)
+    password: str = Field(max_length=255)
+    description: str
+
+
+class ClientVaultCreate(ClientVaultBase):
+    pass
+
+
+class ClientVaultRead(ClientVaultBase):
+    id: int
+    created_by: Optional[int] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class ClientVault(ClientVaultBase, table=True):
+    __tablename__: str = "client_vaults"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    client_employee_id: str = Field(
+        max_length=255,
+        foreign_key="users.client_employee_id",
+        index=True,
+    )
+    username: str = Field(max_length=255)
+    password: str = Field(max_length=255)
+    description: str = Field(sa_column=Column(Text, nullable=False))
+    created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    created_at: Optional[datetime] = Field(
+        default_factory=get_datetime_utc,
+        sa_type=DateTime(timezone=True),
+    )
+    updated_at: Optional[datetime] = Field(
+        default_factory=get_datetime_utc,
+        sa_type=DateTime(timezone=True),
+    )
+
+    client: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "primaryjoin": "ClientVault.client_employee_id == User.client_employee_id"
+        },
+        back_populates="vaults",
+    )
 
 class Message(SQLModel):
     message: str
