@@ -935,6 +935,23 @@ def get_client_vaults_route(
         "data": encrypted_data,
     }
 
+@app.delete(
+    "/delete_vault/{vault_id}",
+    tags=["Vault"],
+    status_code=status.HTTP_200_OK,
+)
+def delete_client_vault_route(
+    vault_id: int,
+    db: SessionDep,
+    current_user: CurrentUser,
+):
+    crud.delete_client_vault(session=db, vault_id=vault_id)
+
+    return {
+        "status": 200,
+        "message": "Vault entry deleted successfully.",
+    }
+
 # ==========================================
 # QUOTATIONS
 # ==========================================

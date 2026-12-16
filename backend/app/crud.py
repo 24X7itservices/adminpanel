@@ -360,6 +360,22 @@ def get_vaults_by_client_employee_id(
     )
     return session.exec(statement).all()
 
+def delete_client_vault(
+    *,
+    session: Session,
+    vault_id: int,
+) -> bool:
+    vault = session.get(ClientVault, vault_id)
+    if not vault:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Vault entry with ID '{vault_id}' not found.",
+        )
+
+    session.delete(vault)
+    session.commit()
+    return True
+
 def create_quotation(
     *, session: Session, quotation_in: QuotationCreateRequest
 ) -> Quotation:
